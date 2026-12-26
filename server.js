@@ -11,9 +11,22 @@ const server = http.createServer(app);
 const io = new Server(server);
 
 const PORT = Number(process.env.PORT || 4000);
-const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+const DATABASE_URL = String(process.env.DATABASE_URL || "").trim();
 
-app.use(express.json());
+if (!DATABASE_URL) {
+  console.error("Missing DATABASE_URL environment variable.");
+  process.exit(1);
+}
+
+const pool = new Pool({
+  connectionString: DATABASE_URL,
+  ssl:
+    DATABASE_URL.includes("localhost") || DATABASE_URL.includes("127.0.0.1")
+      ? false
+      : { rejectUnauthorized: false },
+});
+
+app.use(express.json({ limit: "256kb" }));
 app.use(express.static(path.join(__dirname, "public")));
 
 const DEFAULT_SETTINGS = {
@@ -23,32 +36,55 @@ const DEFAULT_SETTINGS = {
   community_url: "https://example.com",
   allow_slang: false,
   allow_links: false,
-  allow_phones: false
+  allow_phones: false,
 };
 
 let settings = { ...DEFAULT_SETTINGS };
 
 function sha256(v) {
-  return crypto.createHash("sha256").update(String(v || "")).digest("hex");
+  return crypto
+    .createHash("sha256")
+    .update(String(v || "").trim())
+    .digest("hex")
+    .toLowerCase();
+}
+
+function timingSafeEqualHex(aHex, bHex) {
+  if (!aHex || !bHex || aHex.length !== bHex.length) return false;
+  const a = Buffer.from(aHex, "hex");
+  const b = Buffer.from(bHex, "hex");
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function verifyHostPassword(pass) {
+  const cleanPass = String(pass || "").trim();
+  if (!cleanPass) return false;
+
+  const expectedHash = String(process.env.HOST_PASSWORD_HASH || "")
+    .trim()
+    .toLowerCase();
+  const expectedPlain = String(process.env.HOST_PASSWORD || "").trim();
+
+  const hashOk =
+    expectedHash.length === 64 && timingSafeEqualHex(sha256(cleanPass), expectedHash);
+  const plainOk = Boolean(expectedPlain) && cleanPass === expectedPlain;
+
+  return hashOk || plainOk;
 }
 
 function requireHost(req, res, next) {
-  const pass = String(req.headers["x-host-password"] || "").trim();
-  const expectedHash = String(process.env.HOST_PASSWORD_HASH || "").trim().toLowerCase();
-  if (!pass || !expectedHash || sha256(pass) !== expectedHash) {
+  const pass =
+    req.headers["x-host-password"] ||
+    (req.body && req.body.password) ||
+    "";
+
+  if (!verifyHostPassword(pass)) {
     return res.status(401).json({ error: "Unauthorized" });
   }
   next();
 }
 
-async function loadSettings() {
-  try {
-    const r = await pool.query("SELECT * FROM host_settings WHERE id = 1");
-    if (r.rows[0]?.data) settings = { ...DEFAULT_SETTINGS, ...r.rows[0].data };
-  } catch (e) {
-    console.error("DB load warning:", e.message);
-  }
-}
 async function initDb() {
   await pool.query(`
     CREATE TABLE IF NOT EXISTS host_settings (
@@ -63,7 +99,47 @@ async function initDb() {
     VALUES (1, '{}'::jsonb)
     ON CONFLICT (id) DO NOTHING;
   `);
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS moderation_logs (
+      id SERIAL PRIMARY KEY,
+      rule TEXT NOT NULL,
+      detail TEXT NOT NULL DEFAULT '',
+      socket_id TEXT NOT NULL DEFAULT '',
+      created_at TIMESTAMPTZ DEFAULT NOW()
+    );
+  `);
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS chat_archives (
+      id SERIAL PRIMARY KEY,
+      summary TEXT NOT NULL DEFAULT 'Anonymous Session',
+      created_at TIMESTAMPTZ DEFAULT NOW()
+    );
+  `);
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS chat_messages (
+      id SERIAL PRIMARY KEY,
+      archive_id INTEGER REFERENCES chat_archives(id) ON DELETE CASCADE,
+      sender_nick TEXT NOT NULL DEFAULT 'Anonymous',
+      message_text TEXT NOT NULL,
+      created_at TIMESTAMPTZ DEFAULT NOW()
+    );
+  `);
 }
+
+async function loadSettings() {
+  try {
+    const r = await pool.query("SELECT data FROM host_settings WHERE id = 1");
+    if (r.rows[0]?.data && typeof r.rows[0].data === "object") {
+      settings = { ...DEFAULT_SETTINGS, ...r.rows[0].data };
+    }
+  } catch (e) {
+    console.error("DB load warning:", e.message);
+  }
+}
+
 function normalizeShortSlang(input) {
   return String(input || "")
     .toLowerCase()
@@ -78,11 +154,9 @@ function normalizeShortSlang(input) {
 }
 
 const SLANG_PATTERNS = [
-  // Short-form / initialism slang (exact word match)
   /\b(bc|mc|kp|bs|bcs|wtf|stfu|gtfo|kys|mf|mfs|smh|ngl|fuck|dick|bitch|suck|shawwa|abal)\b/i,
-  // Common Banglish / Bengali forms alongside short codes
   /\b(bhenchod|madarchod|chod|choda|chutiya|lund|gandu|randi|harami|shala|kuttar|baler)\b/i,
-  /(খানকি|মাগি|চোদা|চোদন|বাঞ্চোত|মাদারচোদ|হারামি|কুত্তার|বেশ্যা|বাল|গু)/i
+  /(খানকি|মাগি|চোদা|চোদন|বাঞ্চোত|মাদারচোদ|হারামি|কুত্তার|বেশ্যা|বাল|গু)/i,
 ];
 
 function checkModeration(text) {
@@ -98,17 +172,48 @@ function checkModeration(text) {
   if (!settings.allow_phones && /(\+?\d[\d\s\-]{7,}\d)/.test(raw)) {
     return "PHONE";
   }
-  if (!settings.allow_slang && SLANG_PATTERNS.some((rx) => rx.test(clean) || rx.test(raw))) {
+  if (
+    !settings.allow_slang &&
+    SLANG_PATTERNS.some((rx) => rx.test(clean) || rx.test(raw))
+  ) {
     return "SLANG";
   }
   return null;
 }
 
+app.get("/api/health", async (_req, res) => {
+  try {
+    await pool.query("SELECT 1");
+    const expectedHash = String(process.env.HOST_PASSWORD_HASH || "").trim();
+    const expectedPlain = String(process.env.HOST_PASSWORD || "").trim();
+    res.json({
+      ok: true,
+      db: "connected",
+      hashConfigured: expectedHash.length === 64 || Boolean(expectedPlain),
+      settings,
+    });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
+app.post("/api/host/login", (req, res) => {
+  const pass =
+    req.headers["x-host-password"] ||
+    (req.body && req.body.password) ||
+    "";
+
+  if (!verifyHostPassword(pass)) {
+    return res.status(401).json({ ok: false, error: "Wrong host password." });
+  }
+  return res.json({ ok: true });
+});
+
 app.get("/api/host/overview", requireHost, async (_req, res) => {
   try {
     const [logs, archives] = await Promise.all([
       pool.query("SELECT * FROM moderation_logs ORDER BY id DESC LIMIT 50"),
-      pool.query("SELECT * FROM chat_archives ORDER BY id DESC LIMIT 30")
+      pool.query("SELECT * FROM chat_archives ORDER BY id DESC LIMIT 30"),
     ]);
     res.json({ settings, logs: logs.rows, archives: archives.rows });
   } catch (e) {
@@ -138,27 +243,26 @@ app.get("/api/host/messages/:archiveId", requireHost, async (req, res) => {
 
 app.post("/api/host/settings", requireHost, async (req, res) => {
   const next = {
-    chat_enabled: Boolean(req.body.chat_enabled),
-    maintenance_mode: Boolean(req.body.maintenance_mode),
-    show_community: Boolean(req.body.show_community),
-    community_url: String(req.body.community_url || "https://example.com").trim() || "https://example.com",
-    allow_slang: Boolean(req.body.allow_slang),
-    allow_links: Boolean(req.body.allow_links),
-    allow_phones: Boolean(req.body.allow_phones)
+    chat_enabled: Boolean(req.body?.chat_enabled),
+    maintenance_mode: Boolean(req.body?.maintenance_mode),
+    show_community: Boolean(req.body?.show_community),
+    community_url:
+      String(req.body?.community_url || "https://example.com").trim() ||
+      "https://example.com",
+    allow_slang: Boolean(req.body?.allow_slang),
+    allow_links: Boolean(req.body?.allow_links),
+    allow_phones: Boolean(req.body?.allow_phones),
   };
 
   try {
     const r = await pool.query(
       `UPDATE host_settings
-       SET chat_enabled=$1, maintenance_mode=$2, show_community=$3, community_url=$4,
-           allow_slang=$5, allow_links=$6, allow_phones=$7, updated_at=NOW()
-       WHERE id=1 RETURNING *`,
-      [
-        next.chat_enabled, next.maintenance_mode, next.show_community,
-        next.community_url, next.allow_slang, next.allow_links, next.allow_phones
-      ]
+       SET data = $1::jsonb, updated_at = NOW()
+       WHERE id = 1
+       RETURNING data`,
+      [JSON.stringify(next)]
     );
-    settings = { ...DEFAULT_SETTINGS, ...(r.rows[0] || next) };
+    settings = { ...DEFAULT_SETTINGS, ...(r.rows[0]?.data || next) };
   } catch (e) {
     console.error("Settings save warning:", e.message);
     settings = { ...next };
@@ -179,7 +283,7 @@ function emitStats() {
   for (const u of users.values()) if (u.partnerId) paired++;
   io.emit("statsUpdate", {
     online: io.engine.clientsCount,
-    inChat: Math.floor(paired / 2)
+    inChat: Math.floor(paired / 2),
   });
 }
 
@@ -260,7 +364,7 @@ io.on("connection", (socket) => {
     u.profile = {
       nick: String(profile?.nick || "Stranger").slice(0, 24),
       year: String(profile?.year || ""),
-      area: String(profile?.area || "")
+      area: String(profile?.area || ""),
     };
     unpair(socket.id, true);
     match(socket.id);
@@ -278,10 +382,12 @@ io.on("connection", (socket) => {
 
   socket.on("reportStranger", () => {
     const u = users.get(socket.id);
-    pool.query(
-      "INSERT INTO moderation_logs (rule, detail, socket_id) VALUES ($1,$2,$3)",
-      ["REPORT", `Partner: ${u?.partnerId || "none"}`, socket.id]
-    ).catch((e) => console.error("Report log error:", e.message));
+    pool
+      .query(
+        "INSERT INTO moderation_logs (rule, detail, socket_id) VALUES ($1,$2,$3)",
+        ["REPORT", `Partner: ${u?.partnerId || "none"}`, socket.id]
+      )
+      .catch((e) => console.error("Report log error:", e.message));
     unqueue(socket.id);
     unpair(socket.id, true);
   });
@@ -297,10 +403,12 @@ io.on("connection", (socket) => {
       const warningText = `${rule} detected! Chat closed & finding a new stranger...`;
 
       socket.emit("messageBlocked", warningText);
-      pool.query(
-        "INSERT INTO moderation_logs (rule, detail, socket_id) VALUES ($1,$2,$3)",
-        [rule, text.slice(0, 120), socket.id]
-      ).catch((e) => console.error("Moderation log error:", e.message));
+      pool
+        .query(
+          "INSERT INTO moderation_logs (rule, detail, socket_id) VALUES ($1,$2,$3)",
+          [rule, text.slice(0, 120), socket.id]
+        )
+        .catch((e) => console.error("Moderation log error:", e.message));
 
       const partnerId = u.partnerId;
       unpair(socket.id, true);
@@ -316,10 +424,12 @@ io.on("connection", (socket) => {
     io.to(u.partnerId).emit("chatMessage", { text });
 
     if (u.archiveId) {
-      pool.query(
-        "INSERT INTO chat_messages (archive_id, sender_nick, message_text) VALUES ($1,$2,$3)",
-        [u.archiveId, u.profile?.nick || "Anonymous", text]
-      ).catch((e) => console.error("Archive msg error:", e.message));
+      pool
+        .query(
+          "INSERT INTO chat_messages (archive_id, sender_nick, message_text) VALUES ($1,$2,$3)",
+          [u.archiveId, u.profile?.nick || "Anonymous", text]
+        )
+        .catch((e) => console.error("Archive msg error:", e.message));
     }
   });
 
@@ -339,6 +449,8 @@ initDb()
   .catch((e) => console.error("DB init warning:", e.message))
   .finally(() => {
     loadSettings().finally(() => {
-      server.listen(PORT, () => console.log(`AUCIAN (PG) running on http://localhost:${PORT}`));
+      server.listen(PORT, () =>
+        console.log(`AUCIAN (PG) running on http://localhost:${PORT}`)
+      );
     });
-  });  
+  });
