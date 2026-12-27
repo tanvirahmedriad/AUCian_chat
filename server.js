@@ -154,9 +154,8 @@ function normalizeShortSlang(input) {
 }
 
 const SLANG_PATTERNS = [
-  /\b(bc|mc|kp|bs|bcs|wtf|stfu|gtfo|kys|mf|mfs|smh|ngl|fuck|dick|bitch|suck|shawwa|abal)\b/i,
-  /\b(bhenchod|madarchod|chod|choda|chutiya|lund|gandu|randi|harami|shala|kuttar|baler)\b/i,
-  /(খানকি|মাগি|চোদা|চোদন|বাঞ্চোত|মাদারচোদ|হারামি|কুত্তার|বেশ্যা|বাল|গু)/i,
+  // Short-form / initialism slang (exact word match)
+  /\b(?:bc|mc|kp|bs|khanki magi|stfu|gtfo|kys|mf|mfs|smh|ngl|fuck|dick|bitch|suck|shawwa|abal|bhenchod|madarchod|chod|choda|chutiya|lund|gandu|randi|harami|kuttar|baler|খানকি|মাগি|চোদা|চোদন|বাঞ্চোত|মাদারচোদ|হারামি|কুত্তার|বেশ্যা|বাল|গু|magi|gay|lewra|madari|bessha|porn|noti)\b/i
 ];
 
 function checkModeration(text) {
